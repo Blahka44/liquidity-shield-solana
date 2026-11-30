@@ -4,114 +4,76 @@ import { Buffer } from "buffer";
 import { createHash } from "crypto";
 
 const idl = require("../target/idl/liquidity_shield_solana.json");
+const ACTION_TAGS: Record<string, number> = { pause: 0, move: 1, rebalance: 2, hold: 3 };
 
-const ACTION_TAGS: Record<string, number> = {
-  pause: 0,
-  move: 1,
-  rebalance: 2,
-  hold: 3,
-};
-
-function sha256(...parts: Buffer[]) {
+function sha256(...parts: Buffer[]): Buffer {
   const hash = createHash("sha256");
-
-  for (const part of parts) {
-    hash.update(part);
-  }
-
+  for (const part of parts) hash.update(part);
   return hash.digest();
 }
-
-function outcomeName(outcome: Record<string, unknown>) {
-  return Object.keys(outcome)[0];
+function outcomeName(value: Record<string, unknown>): string {
+  return Object.keys(value)[0];
 }
 
 async function main() {
-  const [recordAddress, rawInputJson, actionInput, expectedPolicyAddress] =
-    process.argv.slice(2);
-
+  const [recordAddress, rawInputJson, actionInput, expectedPolicyAddress] = process.argv.slice(2);
   if (!recordAddress || rawInputJson === undefined || !actionInput) {
-    throw new Error(
-      [
-        "Usage:",
-        "npx ts-node scripts/verify_attestation.ts",
-        "<decision-record-PDA>",
-        "'<exact-raw-input-json>'",
-        "<pause|move|rebalance|hold>",
-        "[expected-policy-PDA]",
-      ].join(" "),
-    );
+    throw new Error("Usage: npx ts-node scripts/verify_attestation.ts <record-PDA> '<exact-raw-input-json>' <pause|move|rebalance|hold> [policy-PDA]");
   }
-
   const action = actionInput.toLowerCase();
-  const actionTag = ACTION_TAGS[action];
-
-  if (actionTag === undefined) {
-    throw new Error(`Unknown action "${actionInput}".`);
-  }
+  const tag = ACTION_TAGS[action];
+  if (tag === undefined) throw new Error(`Unknown action "${actionInput}".`);
 
   const provider = anchor.AnchorProvider.env();
   const program = new Program(idl as Idl, provider) as any;
-  const decisionRecord = new anchor.web3.PublicKey(recordAddress);
+  const recordKey = new anchor.web3.PublicKey(recordAddress);
+  const record = await program.account.decisionRecord.fetch(recordKey);
 
-  // Read-only RPC fetch: this script sends no transaction and changes no state.
-  const record = await program.account.decisionRecord.fetch(decisionRecord);
-
-  const rawInputBytes = Buffer.from(rawInputJson, "utf8");
-  const onChainPolicyHash = Buffer.from(record.policyHash);
-  const expectedRawInputHash = sha256(rawInputBytes);
+  const rawHash = sha256(Buffer.from(rawInputJson, "utf8"));
+  const actionTag = Buffer.from([tag]);
   const expectedDecisionHash = sha256(
-    rawInputBytes,
-    onChainPolicyHash,
-    Buffer.from([actionTag]),
+    Buffer.from("LIQUIDITY_SHIELD_DECISION_V2", "utf8"),
+    rawHash,
+    Buffer.from(record.policyHash),
+    Buffer.from(record.proposalId),
+    Buffer.from(record.riskScore.toArrayLike(Buffer, "le", 8)),
+    actionTag,
+    Buffer.from(record.amount.toArrayLike(Buffer, "le", 8)),
+    record.destination.toBuffer(),
+    record.mint.toBuffer(),
+    Buffer.from(record.policyVersion.toArrayLike(Buffer, "le", 8)),
+    record.agentId.toBuffer(),
+    record.riskOracle.toBuffer(),
   );
 
-  const onChainAction = Object.keys(record.action)[0].toLowerCase();
-  const rawInputHashMatches = expectedRawInputHash.equals(
-    Buffer.from(record.rawInputHash),
-  );
-  const decisionHashMatches = expectedDecisionHash.equals(
-    Buffer.from(record.decisionHash),
-  );
-  const actionMatches = onChainAction === action;
-
-  const policyMatches =
-    expectedPolicyAddress === undefined ||
+  const rawMatches = rawHash.equals(Buffer.from(record.rawInputHash));
+  const actionMatches = Object.keys(record.action)[0].toLowerCase() === action;
+  const policyMatches = expectedPolicyAddress === undefined ||
     record.policy.equals(new anchor.web3.PublicKey(expectedPolicyAddress));
+  const decisionMatches = expectedDecisionHash.equals(Buffer.from(record.decisionHash));
 
-  console.log("\nLIQUIDITY SHIELD ATTESTATION VERIFICATION");
-  console.log("DecisionRecord:", decisionRecord.toBase58());
+  console.log("\\nLIQUIDITY SHIELD V2 ATTESTATION VERIFICATION");
+  console.log("DecisionRecord:", recordKey.toBase58());
   console.log("Policy:", record.policy.toBase58());
   console.log("Agent:", record.agentId.toBase58());
-  console.log("Proposal ID (hex):", Buffer.from(record.proposalId).toString("hex"));
+  console.log("Risk oracle:", record.riskOracle.toBase58());
+  console.log("Proposal ID:", Buffer.from(record.proposalId).toString("hex"));
   console.log("Risk score:", record.riskScore.toString(10));
-  console.log("Action:", onChainAction);
+  console.log("Action:", Object.keys(record.action)[0]);
+  console.log("Amount (mint base units):", record.amount.toString(10));
+  console.log("Destination:", record.destination.toBase58());
+  console.log("Mint:", record.mint.toBase58());
+  console.log("Policy version:", record.policyVersion.toString(10));
   console.log("Outcome:", outcomeName(record.outcome));
-  console.log("Timestamp:", record.timestamp.toString(10));
-  console.log("On-chain raw-input hash:", Buffer.from(record.rawInputHash).toString("hex"));
-  console.log("Computed raw-input hash:", expectedRawInputHash.toString("hex"));
-  console.log("On-chain decision hash:", Buffer.from(record.decisionHash).toString("hex"));
-  console.log("Computed decision hash:", expectedDecisionHash.toString("hex"));
+  console.log("Rejection reason:", outcomeName(record.rejectionReason));
+  console.log("Raw input hash matches:", rawMatches);
+  console.log("Action matches:", actionMatches);
+  console.log("Policy matches:", policyMatches);
+  console.log("Decision hash matches:", decisionMatches);
 
-  console.log("\nCHECKS");
-  console.log(`Raw input hash matches: ${rawInputHashMatches}`);
-  console.log(`Action matches: ${actionMatches}`);
-  console.log(`Policy matches: ${policyMatches}`);
-  console.log(`Decision hash matches: ${decisionHashMatches}`);
-
-  if (
-    !rawInputHashMatches ||
-    !actionMatches ||
-    !policyMatches ||
-    !decisionHashMatches
-  ) {
-    throw new Error("\nVERIFICATION FAILED: supplied inputs do not match the on-chain attestation.");
+  if (!rawMatches || !actionMatches || !policyMatches || !decisionMatches) {
+    throw new Error("VERIFICATION FAILED: supplied input does not reproduce the on-chain v2 attestation.");
   }
-
-  console.log("\nVERIFICATION PASSED: the supplied inputs reproduce the on-chain attestation.");
+  console.log("VERIFICATION PASSED: supplied input reproduces the on-chain v2 attestation.");
 }
-
-main().catch((error) => {
-  console.error(error);
-  process.exit(1);
-});
+main().catch((error) => { console.error(error); process.exit(1); });
