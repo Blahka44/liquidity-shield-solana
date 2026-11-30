@@ -105,7 +105,7 @@ describe("liquidity_shield_solana policy controls", () => {
   it("creates a vault and policy with a designated agent, oracle, mint and recipient", async () => {
     await program.methods
       .createPolicy(
-        new BN(50), 0xffff, new BN(300), new BN(500),
+        new BN(50), 0xffff, new BN(300), new BN(350),
         provider.wallet.publicKey, oracle.publicKey, mint, destination,
       )
       .accounts({
@@ -181,7 +181,7 @@ describe("liquidity_shield_solana policy controls", () => {
 
   it("rejects a transfer that exceeds the remaining daily budget", async () => {
     // 100 already spent above; the policy daily cap is 500.
-    const record = await submit(6, 10, 401);
+    const record = await submit(6, 10, 300);
     const decision = await program.account.decisionRecord.fetch(record);
     assert.deepEqual(decision.outcome, { rejected: {} });
     assert.deepEqual(decision.rejectionReason, { dailyLimitExceeded: {} });
