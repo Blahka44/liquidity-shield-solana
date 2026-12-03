@@ -8,7 +8,7 @@ import {
   TOKEN_PROGRAM_ID,
 } from "@solana/spl-token";
 import { Buffer } from "buffer";
-import { randomBytes } from "crypto";
+import { createHash, randomBytes } from "crypto";
 
 const idl = require("../target/idl/liquidity_shield_solana.json");
 
@@ -16,8 +16,33 @@ const PROGRAM_ID = new anchor.web3.PublicKey(
   "7mgbZq9YseuJpMhnRAthiz6t8i2iLVFgwG9gjkvhHRoH",
 );
 
-const explorer = (address: anchor.web3.PublicKey | string) =>
-  `https://explorer.solana.com/address/${address.toString()}?cluster=devnet`;
+const ACTION_HASH_DOMAIN = Buffer.from("LIQUIDITY_SHIELD_ACTION_V1");
+
+function sha256(...parts: Buffer[]): Buffer {
+  const hash = createHash("sha256");
+
+  for (const part of parts) {
+    hash.update(part);
+  }
+
+  return hash.digest();
+}
+
+function moveActionHash(rawInputJson: string): Buffer {
+  return sha256(
+    ACTION_HASH_DOMAIN,
+    Buffer.from(rawInputJson, "utf8"),
+    Buffer.from([1]), // ActionType::Move
+  );
+}
+
+function explorer(address: anchor.web3.PublicKey | string): string {
+  return `https://explorer.solana.com/address/${address.toString()}?cluster=devnet`;
+}
+
+function txExplorer(signature: string): string {
+  return `https://explorer.solana.com/tx/${signature}?cluster=devnet`;
+}
 
 async function main() {
   const provider = anchor.AnchorProvider.env();
@@ -28,13 +53,16 @@ async function main() {
   const { connection } = provider;
 
   if (!program.programId.equals(PROGRAM_ID)) {
-    throw new Error(
-      `IDL program ID ${program.programId.toBase58()} does not match ${PROGRAM_ID.toBase58()}`,
-    );
+    throw new Error("The IDL does not match the intended devnet program.");
   }
 
   const [policy] = anchor.web3.PublicKey.findProgramAddressSync(
     [Buffer.from("policy"), provider.wallet.publicKey.toBuffer()],
+    program.programId,
+  );
+
+  const [keeperConfig] = anchor.web3.PublicKey.findProgramAddressSync(
+    [Buffer.from("keeper"), policy.toBuffer()],
     program.programId,
   );
 
@@ -50,32 +78,40 @@ async function main() {
 
   console.log("Program:", explorer(program.programId));
   console.log("Policy PDA:", explorer(policy));
+  console.log("KeeperConfig PDA:", explorer(keeperConfig));
   console.log("Vault PDA:", explorer(vault));
-  console.log("Vault authority PDA:", explorer(vaultAuthority));
 
   const policyExists = await connection.getAccountInfo(policy);
 
   if (policyExists === null) {
     const signature = await program.methods
-      .createPolicy(new BN(50), 0xffff)
+      .createPolicy(
+        new BN(50),
+        0xffff,
+        provider.wallet.publicKey,
+      )
       .accounts({
         authority: provider.wallet.publicKey,
         policy,
+        keeperConfig,
         systemProgram: anchor.web3.SystemProgram.programId,
       })
       .rpc();
 
-    console.log("Created policy:", `https://explorer.solana.com/tx/${signature}?cluster=devnet`);
+    console.log("Created policy:", txExplorer(signature));
   } else {
+    // Supports the pre-hardening devnet policy by creating its KeeperConfig.
     const signature = await program.methods
-      .updatePolicy(new BN(50), 0xffff)
+      .setKeeper(provider.wallet.publicKey)
       .accounts({
         authority: provider.wallet.publicKey,
         policy,
+        keeperConfig,
+        systemProgram: anchor.web3.SystemProgram.programId,
       })
       .rpc();
 
-    console.log("Updated policy:", `https://explorer.solana.com/tx/${signature}?cluster=devnet`);
+    console.log("Configured keeper:", txExplorer(signature));
   }
 
   const vaultExists = await connection.getAccountInfo(vault);
@@ -123,15 +159,13 @@ async function main() {
       .rpc();
 
     console.log("Created mint:", explorer(mint));
-    console.log("Created vault:", `https://explorer.solana.com/tx/${signature}?cluster=devnet`);
+    console.log("Created vault:", txExplorer(signature));
   } else {
     const vaultState = await program.account.vault.fetch(vault);
     sourceTokenAccount = vaultState.sourceTokenAccount;
+    mint = (await getAccount(connection, sourceTokenAccount)).mint;
 
-    const sourceAccount = await getAccount(connection, sourceTokenAccount);
-    mint = sourceAccount.mint;
-
-    // The script-created wallet is the mint authority. Add test liquidity for reruns.
+    // Adds fresh demonstration liquidity on a rerun.
     await mintTo(
       connection,
       payer,
@@ -140,9 +174,6 @@ async function main() {
       payer,
       100n,
     );
-
-    console.log("Reusing mint:", explorer(mint));
-    console.log("Reusing vault source token account:", explorer(sourceTokenAccount));
   }
 
   const destinationTokenAccount = (
@@ -154,30 +185,39 @@ async function main() {
     )
   ).address;
 
-  const rejectedProposalId = randomBytes(32);
-  const [rejectedRecord] = anchor.web3.PublicKey.findProgramAddressSync(
-    [Buffer.from("decision"), policy.toBuffer(), rejectedProposalId],
-    program.programId,
-  );
-
+  // Each raw JSON string includes a nonce. Therefore each proposal hash and
+  // DecisionRecord PDA is unique, while an exact replay remains impossible.
   const rejectedRawInput = JSON.stringify({
-    demo: "liquidity-shield-devnet",
+    demo: "liquidity-shield-devnet-hardening",
+    nonce: randomBytes(16).toString("hex"),
     intent: "blocked move",
     amount: 10,
     riskScore: 51,
   });
 
+  const rejectedProposalHash = sha256(
+    Buffer.from(rejectedRawInput, "utf8"),
+  );
+
+  const [rejectedRecord] = anchor.web3.PublicKey.findProgramAddressSync(
+    [Buffer.from("decision"), policy.toBuffer(), rejectedProposalHash],
+    program.programId,
+  );
+
   const rejectedSignature = await program.methods
     .guardedTransfer(
-      [...rejectedProposalId],
+      [...rejectedProposalHash],
       new BN(51),
       { move: {} },
       rejectedRawInput,
+      [...moveActionHash(rejectedRawInput)],
       new BN(10),
     )
     .accounts({
       agent: provider.wallet.publicKey,
+      keeper: provider.wallet.publicKey,
       policy,
+      keeperConfig,
       vault,
       vaultAuthority,
       sourceTokenAccount,
@@ -188,30 +228,37 @@ async function main() {
     })
     .rpc();
 
-  const executedProposalId = randomBytes(32);
-  const [executedRecord] = anchor.web3.PublicKey.findProgramAddressSync(
-    [Buffer.from("decision"), policy.toBuffer(), executedProposalId],
-    program.programId,
-  );
-
   const executedRawInput = JSON.stringify({
-    demo: "liquidity-shield-devnet",
+    demo: "liquidity-shield-devnet-hardening",
+    nonce: randomBytes(16).toString("hex"),
     intent: "approved move",
     amount: 10,
     riskScore: 25,
   });
 
+  const executedProposalHash = sha256(
+    Buffer.from(executedRawInput, "utf8"),
+  );
+
+  const [executedRecord] = anchor.web3.PublicKey.findProgramAddressSync(
+    [Buffer.from("decision"), policy.toBuffer(), executedProposalHash],
+    program.programId,
+  );
+
   const executedSignature = await program.methods
     .guardedTransfer(
-      [...executedProposalId],
+      [...executedProposalHash],
       new BN(25),
       { move: {} },
       executedRawInput,
+      [...moveActionHash(executedRawInput)],
       new BN(10),
     )
     .accounts({
       agent: provider.wallet.publicKey,
+      keeper: provider.wallet.publicKey,
       policy,
+      keeperConfig,
       vault,
       vaultAuthority,
       sourceTokenAccount,
@@ -222,33 +269,23 @@ async function main() {
     })
     .rpc();
 
-  const rejected = await program.account.decisionRecord.fetch(rejectedRecord);
-  const executed = await program.account.decisionRecord.fetch(executedRecord);
   const source = await getAccount(connection, sourceTokenAccount);
   const destination = await getAccount(connection, destinationTokenAccount);
 
-  console.log("\nDEVNET ATTESTATIONS");
+  console.log("\nHARDENED DEVNET ATTESTATIONS");
   console.log("REJECTED record:", explorer(rejectedRecord));
-  console.log(
-    "REJECTED transaction:",
-    `https://explorer.solana.com/tx/${rejectedSignature}?cluster=devnet`,
-  );
-  console.log("REJECTED outcome:", rejected.outcome);
+  console.log("REJECTED transaction:", txExplorer(rejectedSignature));
+  console.log("REJECTED proposal hash:", rejectedProposalHash.toString("hex"));
+  console.log("REJECTED raw input:", rejectedRawInput);
 
-  console.log("EXECUTED record:", explorer(executedRecord));
-  console.log(
-    "EXECUTED transaction:",
-    `https://explorer.solana.com/tx/${executedSignature}?cluster=devnet`,
-  );
-  console.log("EXECUTED outcome:", executed.outcome);
+  console.log("\nEXECUTED record:", explorer(executedRecord));
+  console.log("EXECUTED transaction:", txExplorer(executedSignature));
+  console.log("EXECUTED proposal hash:", executedProposalHash.toString("hex"));
+  console.log("EXECUTED raw input:", executedRawInput);
 
   console.log("\nTOKEN BALANCES");
   console.log("Vault source:", source.amount.toString());
   console.log("Destination:", destination.amount.toString());
-
-  console.log("\nKeep these raw inputs to recompute the stored hashes:");
-  console.log("Rejected raw input:", rejectedRawInput);
-  console.log("Executed raw input:", executedRawInput);
 }
 
 main().catch((error) => {

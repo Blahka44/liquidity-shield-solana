@@ -2,14 +2,38 @@ import * as anchor from "@coral-xyz/anchor";
 import { BN, Idl, Program } from "@coral-xyz/anchor";
 import { assert } from "chai";
 import { Buffer } from "buffer";
+import { createHash } from "crypto";
 import {
   createMint,
   getAccount,
   getOrCreateAssociatedTokenAccount,
   mintTo,
+  TOKEN_PROGRAM_ID,
 } from "@solana/spl-token";
 
 const idl = require("../target/idl/liquidity_shield_solana.json");
+
+const ACTION_HASH_DOMAIN = Buffer.from("LIQUIDITY_SHIELD_ACTION_V1");
+
+function sha256(...parts: Buffer[]): Buffer {
+  const hash = createHash("sha256");
+
+  for (const part of parts) {
+    hash.update(part);
+  }
+
+  return hash.digest();
+}
+
+// Must exactly match Rust:
+// SHA-256("LIQUIDITY_SHIELD_ACTION_V1" || raw_input_json || action_tag)
+function moveActionHash(rawInputJson: string): Buffer {
+  return sha256(
+    ACTION_HASH_DOMAIN,
+    Buffer.from(rawInputJson, "utf8"),
+    Buffer.from([1]), // ActionType::Move
+  );
+}
 
 describe("liquidity_shield_solana", () => {
   const provider = anchor.AnchorProvider.env();
@@ -20,6 +44,11 @@ describe("liquidity_shield_solana", () => {
 
   const [policy] = anchor.web3.PublicKey.findProgramAddressSync(
     [Buffer.from("policy"), provider.wallet.publicKey.toBuffer()],
+    program.programId,
+  );
+
+  const [keeperConfig] = anchor.web3.PublicKey.findProgramAddressSync(
+    [Buffer.from("keeper"), policy.toBuffer()],
     program.programId,
   );
 
@@ -36,12 +65,24 @@ describe("liquidity_shield_solana", () => {
   let sourceTokenAccount: anchor.web3.PublicKey;
   let destinationTokenAccount: anchor.web3.PublicKey;
 
-  it("creates a policy-owned vault transfer path", async () => {
+  function decisionPda(proposalHash: Buffer): anchor.web3.PublicKey {
+    return anchor.web3.PublicKey.findProgramAddressSync(
+      [Buffer.from("decision"), policy.toBuffer(), proposalHash],
+      program.programId,
+    )[0];
+  }
+
+  it("creates a policy, keeper configuration, and vault path", async () => {
     await program.methods
-      .createPolicy(new BN(50), 0xffff)
+      .createPolicy(
+        new BN(50),
+        0xffff,
+        provider.wallet.publicKey,
+      )
       .accounts({
         authority: provider.wallet.publicKey,
         policy,
+        keeperConfig,
         systemProgram: anchor.web3.SystemProgram.programId,
       })
       .rpc();
@@ -54,7 +95,6 @@ describe("liquidity_shield_solana", () => {
       6,
     );
 
-    // `true` explicitly allows the vault-authority PDA to own this ATA.
     sourceTokenAccount = (
       await getOrCreateAssociatedTokenAccount(
         provider.connection,
@@ -96,30 +136,70 @@ describe("liquidity_shield_solana", () => {
       .rpc();
   });
 
-  it("records REJECTED and moves no funds when policy rejects", async () => {
-    const proposalId = Buffer.alloc(32, 1);
-    const [decisionRecord] = anchor.web3.PublicKey.findProgramAddressSync(
-      [Buffer.from("decision"), policy.toBuffer(), proposalId],
-      program.programId,
-    );
+  it("blocks a non-keeper before it can write a decision", async () => {
+    const rawInputJson =
+      '{"intent":"unauthorized move","amount":10,"riskScore":25}';
+    const proposalHash = sha256(Buffer.from(rawInputJson, "utf8"));
+    const unauthorizedKeeper = anchor.web3.Keypair.generate();
+
+    try {
+      await program.methods
+        .guardedTransfer(
+          [...proposalHash],
+          new BN(25),
+          { move: {} },
+          rawInputJson,
+          [...moveActionHash(rawInputJson)],
+          new BN(10),
+        )
+        .accounts({
+          agent: provider.wallet.publicKey,
+          keeper: unauthorizedKeeper.publicKey,
+          policy,
+          keeperConfig,
+          vault,
+          vaultAuthority,
+          sourceTokenAccount,
+          destinationTokenAccount,
+          decisionRecord: decisionPda(proposalHash),
+          tokenProgram: TOKEN_PROGRAM_ID,
+          systemProgram: anchor.web3.SystemProgram.programId,
+        })
+        .signers([unauthorizedKeeper])
+        .rpc();
+
+      assert.fail("Expected UnauthorizedKeeper failure");
+    } catch (error) {
+      assert.include(error.toString(), "UnauthorizedKeeper");
+    }
+  });
+
+  it("records REJECTED and moves no tokens when policy rejects", async () => {
+    const rawInputJson =
+      '{"intent":"blocked move","amount":10,"riskScore":51}';
+    const proposalHash = sha256(Buffer.from(rawInputJson, "utf8"));
+    const decisionRecord = decisionPda(proposalHash);
 
     await program.methods
       .guardedTransfer(
-        [...proposalId],
+        [...proposalHash],
         new BN(51),
         { move: {} },
-        '{"intent":"blocked move","amount":10}',
+        rawInputJson,
+        [...moveActionHash(rawInputJson)],
         new BN(10),
       )
       .accounts({
         agent: provider.wallet.publicKey,
+        keeper: provider.wallet.publicKey,
         policy,
+        keeperConfig,
         vault,
         vaultAuthority,
         sourceTokenAccount,
         destinationTokenAccount,
         decisionRecord,
-        tokenProgram: anchor.utils.token.TOKEN_PROGRAM_ID,
+        tokenProgram: TOKEN_PROGRAM_ID,
         systemProgram: anchor.web3.SystemProgram.programId,
       })
       .rpc();
@@ -132,34 +212,42 @@ describe("liquidity_shield_solana", () => {
     );
 
     assert.deepEqual(decision.outcome, { rejected: {} });
+    assert.equal(decision.riskScore.toString(), "51");
+    assert.deepEqual(
+      Buffer.from(decision.proposalId),
+      proposalHash,
+      "DecisionRecord must store the canonical proposal hash",
+    );
     assert.equal(source.amount.toString(), "100");
     assert.equal(destination.amount.toString(), "0");
   });
 
-  it("records EXECUTED only after the guarded token transfer", async () => {
-    const proposalId = Buffer.alloc(32, 2);
-    const [decisionRecord] = anchor.web3.PublicKey.findProgramAddressSync(
-      [Buffer.from("decision"), policy.toBuffer(), proposalId],
-      program.programId,
-    );
+  it("records EXECUTED only after a keeper-authorized transfer", async () => {
+    const rawInputJson =
+      '{"intent":"approved move","amount":10,"riskScore":25}';
+    const proposalHash = sha256(Buffer.from(rawInputJson, "utf8"));
+    const decisionRecord = decisionPda(proposalHash);
 
     await program.methods
       .guardedTransfer(
-        [...proposalId],
+        [...proposalHash],
         new BN(25),
         { move: {} },
-        '{"intent":"approved move","amount":10}',
+        rawInputJson,
+        [...moveActionHash(rawInputJson)],
         new BN(10),
       )
       .accounts({
         agent: provider.wallet.publicKey,
+        keeper: provider.wallet.publicKey,
         policy,
+        keeperConfig,
         vault,
         vaultAuthority,
         sourceTokenAccount,
         destinationTokenAccount,
         decisionRecord,
-        tokenProgram: anchor.utils.token.TOKEN_PROGRAM_ID,
+        tokenProgram: TOKEN_PROGRAM_ID,
         systemProgram: anchor.web3.SystemProgram.programId,
       })
       .rpc();
@@ -172,7 +260,47 @@ describe("liquidity_shield_solana", () => {
     );
 
     assert.deepEqual(decision.outcome, { executed: {} });
+    assert.equal(decision.riskScore.toString(), "25");
     assert.equal(source.amount.toString(), "90");
     assert.equal(destination.amount.toString(), "10");
+  });
+
+  it("prevents replay of the exact same proposal hash", async () => {
+    const rawInputJson =
+      '{"intent":"approved move","amount":10,"riskScore":25}';
+    const proposalHash = sha256(Buffer.from(rawInputJson, "utf8"));
+
+    try {
+      await program.methods
+        .guardedTransfer(
+          [...proposalHash],
+          new BN(25),
+          { move: {} },
+          rawInputJson,
+          [...moveActionHash(rawInputJson)],
+          new BN(10),
+        )
+        .accounts({
+          agent: provider.wallet.publicKey,
+          keeper: provider.wallet.publicKey,
+          policy,
+          keeperConfig,
+          vault,
+          vaultAuthority,
+          sourceTokenAccount,
+          destinationTokenAccount,
+          decisionRecord: decisionPda(proposalHash),
+          tokenProgram: TOKEN_PROGRAM_ID,
+          systemProgram: anchor.web3.SystemProgram.programId,
+        })
+        .rpc();
+
+      assert.fail("Expected replay attempt to fail");
+    } catch (error) {
+      assert.match(
+        error.toString(),
+        /already in use|AccountAlreadyInitialized|custom program error/i,
+      );
+    }
   });
 });

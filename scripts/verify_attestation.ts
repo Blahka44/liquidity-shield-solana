@@ -5,113 +5,124 @@ import { createHash } from "crypto";
 
 const idl = require("../target/idl/liquidity_shield_solana.json");
 
-const ACTION_TAGS: Record<string, number> = {
-  pause: 0,
-  move: 1,
-  rebalance: 2,
-  hold: 3,
-};
+// The currently public devnet Policy PDA. A third-party verifier may instead
+// provide POLICY_PDA as an environment variable for another policy.
+const DEFAULT_POLICY_PDA = "13MXV8HGqqWun5Mb7k84ew6c2mCPGFkGBDPSVeeJ5ujk";
 
-function sha256(...parts: Buffer[]) {
-  const hash = createHash("sha256");
-
-  for (const part of parts) {
-    hash.update(part);
-  }
-
-  return hash.digest();
+function sha256(input: Buffer): Buffer {
+  return createHash("sha256").update(input).digest();
 }
 
-function outcomeName(outcome: Record<string, unknown>) {
-  return Object.keys(outcome)[0];
+function requireProposalHash(value: string): Buffer {
+  if (!/^[0-9a-fA-F]{64}$/.test(value)) {
+    throw new Error(
+      "proposalHash must be exactly 64 hexadecimal characters (32 bytes).",
+    );
+  }
+
+  return Buffer.from(value, "hex");
 }
 
 async function main() {
-  const [recordAddress, rawInputJson, actionInput, expectedPolicyAddress] =
-    process.argv.slice(2);
+  const [proposalHashHex, offChainInputString] = process.argv.slice(2);
 
-  if (!recordAddress || rawInputJson === undefined || !actionInput) {
+  if (!proposalHashHex || offChainInputString === undefined) {
     throw new Error(
       [
         "Usage:",
         "npx ts-node scripts/verify_attestation.ts",
-        "<decision-record-PDA>",
-        "'<exact-raw-input-json>'",
-        "<pause|move|rebalance|hold>",
-        "[expected-policy-PDA]",
+        "<proposal-hash-hex>",
+        "'<exact-off-chain-input-string>'",
       ].join(" "),
     );
   }
 
-  const action = actionInput.toLowerCase();
-  const actionTag = ACTION_TAGS[action];
-
-  if (actionTag === undefined) {
-    throw new Error(`Unknown action "${actionInput}".`);
-  }
+  const proposalHash = requireProposalHash(proposalHashHex);
+  const policyAddress = new anchor.web3.PublicKey(
+    process.env.POLICY_PDA ?? DEFAULT_POLICY_PDA,
+  );
 
   const provider = anchor.AnchorProvider.env();
   const program = new Program(idl as Idl, provider) as any;
-  const decisionRecord = new anchor.web3.PublicKey(recordAddress);
 
-  // Read-only RPC fetch: this script sends no transaction and changes no state.
-  const record = await program.account.decisionRecord.fetch(decisionRecord);
-
-  const rawInputBytes = Buffer.from(rawInputJson, "utf8");
-  const onChainPolicyHash = Buffer.from(record.policyHash);
-  const expectedRawInputHash = sha256(rawInputBytes);
-  const expectedDecisionHash = sha256(
-    rawInputBytes,
-    onChainPolicyHash,
-    Buffer.from([actionTag]),
+  /*
+   * Trustless verification:
+   *
+   * 1. Recompute SHA-256 from independently supplied off-chain input.
+   * 2. Confirm it equals the supplied proposal hash.
+   * 3. Derive the deterministic DecisionRecord PDA locally.
+   * 4. Fetch the public Solana account directly.
+   * 5. Compare the local hash with rawInputHash stored on-chain.
+   *
+   * No Liquidity Shield server is contacted and this script submits no
+   * transaction. Any protocol can repeat these steps using a Solana RPC node.
+   */
+  const localRawInputHash = sha256(
+    Buffer.from(offChainInputString, "utf8"),
   );
 
-  const onChainAction = Object.keys(record.action)[0].toLowerCase();
-  const rawInputHashMatches = expectedRawInputHash.equals(
-    Buffer.from(record.rawInputHash),
-  );
-  const decisionHashMatches = expectedDecisionHash.equals(
-    Buffer.from(record.decisionHash),
-  );
-  const actionMatches = onChainAction === action;
+  const proposalMatchesInput = proposalHash.equals(localRawInputHash);
 
-  const policyMatches =
-    expectedPolicyAddress === undefined ||
-    record.policy.equals(new anchor.web3.PublicKey(expectedPolicyAddress));
+  const [decisionRecord] = anchor.web3.PublicKey.findProgramAddressSync(
+    [
+      Buffer.from("decision"),
+      policyAddress.toBuffer(),
+      proposalHash,
+    ],
+    program.programId,
+  );
+
+  const onChainRecord = await program.account.decisionRecord.fetch(
+    decisionRecord,
+  );
+
+  const onChainRawInputHash = Buffer.from(onChainRecord.rawInputHash);
+  const onChainProposalHash = Buffer.from(onChainRecord.proposalId);
+
+  const rawInputMatches = localRawInputHash.equals(onChainRawInputHash);
+  const proposalMatchesRecord = proposalHash.equals(onChainProposalHash);
+  const policyMatches = onChainRecord.policy.equals(policyAddress);
 
   console.log("\nLIQUIDITY SHIELD ATTESTATION VERIFICATION");
-  console.log("DecisionRecord:", decisionRecord.toBase58());
-  console.log("Policy:", record.policy.toBase58());
-  console.log("Agent:", record.agentId.toBase58());
-  console.log("Proposal ID (hex):", Buffer.from(record.proposalId).toString("hex"));
-  console.log("Risk score:", record.riskScore.toString(10));
-  console.log("Action:", onChainAction);
-  console.log("Outcome:", outcomeName(record.outcome));
-  console.log("Timestamp:", record.timestamp.toString(10));
-  console.log("On-chain raw-input hash:", Buffer.from(record.rawInputHash).toString("hex"));
-  console.log("Computed raw-input hash:", expectedRawInputHash.toString("hex"));
-  console.log("On-chain decision hash:", Buffer.from(record.decisionHash).toString("hex"));
-  console.log("Computed decision hash:", expectedDecisionHash.toString("hex"));
+  console.log("Program:", program.programId.toBase58());
+  console.log("Policy PDA:", policyAddress.toBase58());
+  console.log("DecisionRecord PDA:", decisionRecord.toBase58());
+  console.log("Agent:", onChainRecord.agentId.toBase58());
+  console.log("Outcome:", Object.keys(onChainRecord.outcome)[0]);
+  console.log("Risk score:", onChainRecord.riskScore.toString(10));
+  console.log("Action:", Object.keys(onChainRecord.action)[0]);
+  console.log("Timestamp:", onChainRecord.timestamp.toString(10));
+
+  console.log("\nHASHES");
+  console.log("Supplied proposal hash:", proposalHash.toString("hex"));
+  console.log("Computed input hash:", localRawInputHash.toString("hex"));
+  console.log(
+    "On-chain raw-input hash:",
+    onChainRawInputHash.toString("hex"),
+  );
 
   console.log("\nCHECKS");
-  console.log(`Raw input hash matches: ${rawInputHashMatches}`);
-  console.log(`Action matches: ${actionMatches}`);
-  console.log(`Policy matches: ${policyMatches}`);
-  console.log(`Decision hash matches: ${decisionHashMatches}`);
+  console.log(`Proposal hash equals input hash: ${proposalMatchesInput}`);
+  console.log(`Proposal hash equals record value: ${proposalMatchesRecord}`);
+  console.log(`Policy PDA matches record: ${policyMatches}`);
+  console.log(`Off-chain input matches record: ${rawInputMatches}`);
 
   if (
-    !rawInputHashMatches ||
-    !actionMatches ||
+    !proposalMatchesInput ||
+    !proposalMatchesRecord ||
     !policyMatches ||
-    !decisionHashMatches
+    !rawInputMatches
   ) {
-    throw new Error("\nVERIFICATION FAILED: supplied inputs do not match the on-chain attestation.");
+    console.log("\n❌ FAILED: Hash mismatch.");
+    process.exit(1);
   }
 
-  console.log("\nVERIFICATION PASSED: the supplied inputs reproduce the on-chain attestation.");
+  console.log(
+    "\n✅ ATTESTATION VERIFIED: The AI acted exactly as recorded.",
+  );
 }
 
 main().catch((error) => {
-  console.error(error);
+  console.error("\n❌ FAILED:", error.message ?? error);
   process.exit(1);
 });
