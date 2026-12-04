@@ -9,6 +9,10 @@ const DEFAULT_POLICY_PDA = "13MXV8HGqqWun5Mb7k84ew6c2mCPGFkGBDPSVeeJ5ujk";
 
 const POLICY_HASH_DOMAIN = Buffer.from("LIQUIDITY_SHIELD_POLICY_V1", "utf8");
 const ACTION_HASH_DOMAIN = Buffer.from("LIQUIDITY_SHIELD_ACTION_V1", "utf8");
+const DECISION_HASH_DOMAIN_V2 = Buffer.from(
+  "LIQUIDITY_SHIELD_DECISION_V2",
+  "utf8",
+);
 
 function sha256(...parts: Buffer[]): Buffer {
   const hasher = createHash("sha256");
@@ -73,6 +77,26 @@ function hashPolicy(policy: any): Buffer {
   );
 }
 
+function hashDecisionV2(
+  rawInput: string,
+  record: any,
+  action: number,
+): Buffer {
+  return sha256(
+    DECISION_HASH_DOMAIN_V2,
+    Buffer.from(rawInput, "utf8"),
+    Buffer.from(record.policyHash),
+    toLittleEndian(record.policyVersion, 8),
+    Buffer.from([action]),
+    toLittleEndian(record.riskScore, 8),
+    toLittleEndian(record.amount, 8),
+    record.vault.toBuffer(),
+    record.sourceTokenAccount.toBuffer(),
+    record.destinationTokenAccount.toBuffer(),
+    record.mint.toBuffer(),
+  );
+}
+
 async function main() {
   const [proposalHashHex, offChainInputString] = process.argv.slice(2);
 
@@ -101,7 +125,8 @@ async function main() {
    * 1. Recompute SHA-256 of the exact supplied raw input.
    * 2. Derive the DecisionRecord PDA locally from policy + proposal hash.
    * 3. Fetch Policy and DecisionRecord directly from Solana RPC.
-   * 4. Recompute the action commitment and decision commitment.
+   * 4. Recompute the action commitment and the transfer-bound decision
+   *    commitment, including amount, vault, source, destination, and mint.
    * 5. Compare every reproducible value to the immutable account data.
    *
    * This script sends no transaction and contacts no Liquidity Shield server.
@@ -121,7 +146,7 @@ async function main() {
     );
 
   const [onChainRecord, onChainPolicy] = await Promise.all([
-    program.account.decisionRecord.fetch(decisionRecord),
+    program.account.decisionRecordV2.fetch(decisionRecord),
     program.account.policy.fetch(policyAddress),
   ]);
 
@@ -140,14 +165,10 @@ async function main() {
     Buffer.from([tag]),
   );
 
-  /*
-   * Matches the program's decision_hash:
-   * SHA-256(raw_input_json || stored_policy_hash || action_tag).
-   */
-  const computedDecisionHash = sha256(
-    Buffer.from(offChainInputString, "utf8"),
-    onChainPolicyHash,
-    Buffer.from([tag]),
+  const computedDecisionHash = hashDecisionV2(
+    offChainInputString,
+    onChainRecord,
+    tag,
   );
 
   // Informational: current policy state can legitimately differ after updates.
@@ -172,6 +193,15 @@ async function main() {
   console.log("Risk score:", onChainRecord.riskScore.toString(10));
   console.log("Action:", actionName);
   console.log("Action tag:", tag);
+  console.log("Policy version:", onChainRecord.policyVersion.toString(10));
+  console.log("Vault:", onChainRecord.vault.toBase58());
+  console.log("Source token account:", onChainRecord.sourceTokenAccount.toBase58());
+  console.log(
+    "Destination token account:",
+    onChainRecord.destinationTokenAccount.toBase58(),
+  );
+  console.log("Mint:", onChainRecord.mint.toBase58());
+  console.log("Amount:", onChainRecord.amount.toString(10));
   console.log("Timestamp:", onChainRecord.timestamp.toString(10));
 
   console.log("\nHASHES");

@@ -222,7 +222,7 @@ async function main() {
       vaultAuthority,
       sourceTokenAccount,
       destinationTokenAccount,
-      decisionRecord: rejectedRecord,
+      decisionRecordV2: rejectedRecord,
       tokenProgram: TOKEN_PROGRAM_ID,
       systemProgram: anchor.web3.SystemProgram.programId,
     })
@@ -263,7 +263,7 @@ async function main() {
       vaultAuthority,
       sourceTokenAccount,
       destinationTokenAccount,
-      decisionRecord: executedRecord,
+      decisionRecordV2: executedRecord,
       tokenProgram: TOKEN_PROGRAM_ID,
       systemProgram: anchor.web3.SystemProgram.programId,
     })

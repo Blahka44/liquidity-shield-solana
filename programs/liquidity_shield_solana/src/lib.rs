@@ -6,6 +6,9 @@ declare_id!("7mgbZq9YseuJpMhnRAthiz6t8i2iLVFgwG9gjkvhHRoH");
 
 const POLICY_HASH_DOMAIN: &[u8] = b"LIQUIDITY_SHIELD_POLICY_V1";
 const ACTION_HASH_DOMAIN: &[u8] = b"LIQUIDITY_SHIELD_ACTION_V1";
+// Versioned separately from the policy and action commitments because this
+// commitment binds the exact SPL Token transfer accounts and amount.
+const DECISION_HASH_DOMAIN_V2: &[u8] = b"LIQUIDITY_SHIELD_DECISION_V2";
 
 #[program]
 pub mod liquidity_shield_solana {
@@ -124,12 +127,21 @@ pub mod liquidity_shield_solana {
             ErrorCode::ActionHashMismatch
         );
 
-        // Public, independently reproducible decision commitment.
-        let decision_hash = sha256(&[
-            raw_input_json.as_bytes(),
-            &policy.policy_hash,
-            &[action.tag()],
-        ]);
+        // Public, independently reproducible commitment to both the AI input
+        // and the actual transfer requested by this instruction. Raw JSON is
+        // opaque context; auditors must rely on these typed fields for the
+        // transfer that the program was asked to execute.
+        let decision_hash = hash_decision_v2(
+            &raw_input_json,
+            policy,
+            action,
+            risk_score,
+            amount,
+            ctx.accounts.vault.key(),
+            ctx.accounts.source_token_account.key(),
+            ctx.accounts.destination_token_account.key(),
+            ctx.accounts.source_token_account.mint,
+        );
 
         let approved = risk_score <= 100
             && risk_score <= policy.max_risk_score
@@ -139,7 +151,7 @@ pub mod liquidity_shield_solana {
 
         if !approved {
             write_decision(
-                &mut ctx.accounts.decision_record,
+                &mut ctx.accounts.decision_record_v2,
                 policy.key(),
                 ctx.accounts.agent.key(),
                 proposal_hash,
@@ -148,12 +160,18 @@ pub mod liquidity_shield_solana {
                 raw_input_hash,
                 decision_hash,
                 policy.policy_hash,
+                policy.version,
+                ctx.accounts.vault.key(),
+                ctx.accounts.source_token_account.key(),
+                ctx.accounts.destination_token_account.key(),
+                ctx.accounts.source_token_account.mint,
+                amount,
                 Outcome::Rejected,
-                ctx.bumps.decision_record,
+                ctx.bumps.decision_record_v2,
             )?;
 
             emit!(DecisionAttested {
-                decision_record: ctx.accounts.decision_record.key(),
+                decision_record: ctx.accounts.decision_record_v2.key(),
                 outcome: Outcome::Rejected,
                 decision_hash,
             });
@@ -185,7 +203,7 @@ pub mod liquidity_shield_solana {
         )?;
 
         write_decision(
-            &mut ctx.accounts.decision_record,
+            &mut ctx.accounts.decision_record_v2,
             policy.key(),
             ctx.accounts.agent.key(),
             proposal_hash,
@@ -194,12 +212,18 @@ pub mod liquidity_shield_solana {
             raw_input_hash,
             decision_hash,
             policy.policy_hash,
+            policy.version,
+            ctx.accounts.vault.key(),
+            ctx.accounts.source_token_account.key(),
+            ctx.accounts.destination_token_account.key(),
+            ctx.accounts.source_token_account.mint,
+            amount,
             Outcome::Executed,
-            ctx.bumps.decision_record,
+            ctx.bumps.decision_record_v2,
         )?;
 
         emit!(DecisionAttested {
-            decision_record: ctx.accounts.decision_record.key(),
+            decision_record: ctx.accounts.decision_record_v2.key(),
             outcome: Outcome::Executed,
             decision_hash,
         });
@@ -366,11 +390,14 @@ pub struct GuardedTransfer<'info> {
     #[account(
         init,
         payer = agent,
-        space = 8 + DecisionRecord::INIT_SPACE,
+        space = 8 + DecisionRecordV2::INIT_SPACE,
         seeds = [b"decision", policy.key().as_ref(), proposal_hash.as_ref()],
         bump
     )]
-    pub decision_record: Account<'info, DecisionRecord>,
+    // V2 uses the existing PDA address. Therefore a legacy DecisionRecord at
+    // this proposal PDA still blocks an exact replay, while its old account
+    // layout remains decodable as DecisionRecord.
+    pub decision_record_v2: Account<'info, DecisionRecordV2>,
 
     pub token_program: Program<'info, Token>,
     pub system_program: Program<'info, System>,
@@ -418,6 +445,35 @@ pub struct DecisionRecord {
     pub proposal_id: [u8; 32],
     pub risk_score: u64,
     pub action: ActionType,
+    pub raw_input_hash: [u8; 32],
+    pub decision_hash: [u8; 32],
+    pub policy_hash: [u8; 32],
+    pub outcome: Outcome,
+    pub timestamp: i64,
+    // Canonical PDA bump, retained for deterministic verification.
+    pub bump: u8,
+}
+
+// V2 is a new account discriminator so historical DecisionRecords retain
+// their original layout. Its PDA seeds intentionally match V1, preserving
+// replay protection across the schema upgrade.
+#[account]
+#[derive(InitSpace)]
+pub struct DecisionRecordV2 {
+    pub policy: Pubkey,
+    pub agent_id: Pubkey,
+    pub proposal_id: [u8; 32],
+    // Snapshot of the policy version used when this decision was evaluated.
+    pub policy_version: u64,
+    pub risk_score: u64,
+    pub action: ActionType,
+    // Typed transfer parameters bound into decision_hash. These are the
+    // authoritative execution values, unlike the opaque raw input JSON.
+    pub vault: Pubkey,
+    pub source_token_account: Pubkey,
+    pub destination_token_account: Pubkey,
+    pub mint: Pubkey,
+    pub amount: u64,
     pub raw_input_hash: [u8; 32],
     pub decision_hash: [u8; 32],
     pub policy_hash: [u8; 32],
@@ -531,6 +587,40 @@ fn hash_action(raw_input_json: &str, action: ActionType) -> [u8; 32] {
     ])
 }
 
+// SHA-256(
+//   decision domain || raw input || policy hash || policy version || action tag
+//   || risk score || amount || vault || source token account
+//   || destination token account || mint
+// )
+//
+// Every transfer-relevant field is encoded in a fixed-width form. This lets an
+// independent verifier reproduce the exact commitment from the DecisionRecord.
+fn hash_decision_v2(
+    raw_input_json: &str,
+    policy: &Policy,
+    action: ActionType,
+    risk_score: u64,
+    amount: u64,
+    vault: Pubkey,
+    source_token_account: Pubkey,
+    destination_token_account: Pubkey,
+    mint: Pubkey,
+) -> [u8; 32] {
+    sha256(&[
+        DECISION_HASH_DOMAIN_V2,
+        raw_input_json.as_bytes(),
+        &policy.policy_hash,
+        &policy.version.to_le_bytes(),
+        &[action.tag()],
+        &risk_score.to_le_bytes(),
+        &amount.to_le_bytes(),
+        vault.as_ref(),
+        source_token_account.as_ref(),
+        destination_token_account.as_ref(),
+        mint.as_ref(),
+    ])
+}
+
 // SHA-256(parts concatenated in the supplied order).
 fn sha256(parts: &[&[u8]]) -> [u8; 32] {
     let mut hasher = Sha256::new();
@@ -544,7 +634,7 @@ fn sha256(parts: &[&[u8]]) -> [u8; 32] {
 
 #[allow(clippy::too_many_arguments)]
 fn write_decision(
-    record: &mut Account<DecisionRecord>,
+    record: &mut Account<DecisionRecordV2>,
     policy: Pubkey,
     agent_id: Pubkey,
     proposal_hash: [u8; 32],
@@ -553,14 +643,26 @@ fn write_decision(
     raw_input_hash: [u8; 32],
     decision_hash: [u8; 32],
     policy_hash: [u8; 32],
+    policy_version: u64,
+    vault: Pubkey,
+    source_token_account: Pubkey,
+    destination_token_account: Pubkey,
+    mint: Pubkey,
+    amount: u64,
     outcome: Outcome,
     bump: u8,
 ) -> Result<()> {
     record.policy = policy;
     record.agent_id = agent_id;
     record.proposal_id = proposal_hash;
+    record.policy_version = policy_version;
     record.risk_score = risk_score;
     record.action = action;
+    record.vault = vault;
+    record.source_token_account = source_token_account;
+    record.destination_token_account = destination_token_account;
+    record.mint = mint;
+    record.amount = amount;
     record.raw_input_hash = raw_input_hash;
     record.decision_hash = decision_hash;
     record.policy_hash = policy_hash;
