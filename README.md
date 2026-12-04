@@ -69,6 +69,17 @@ The hardened implementation is deployed on Solana Devnet and was verified with l
 
 Both records were independently verified by reproducing SHA-256 hashes from their exact raw inputs.
 
+### Canonical policy-v2 verification
+
+The original policy was refreshed under the hardened policy-hash formula without changing its risk limit (`50`) or allowed-action mask (`65535`). The refresh incremented its version from `1` to `2`.
+
+- Policy hash refresh: [`YtDTs1V72SPN9CXpYeEttrDHzqd1boj6N8t2MeH9pPniXUK8u3dhagYMBpP8MojU45xz8dJQhNoryda35qoqtx8`](https://explorer.solana.com/tx/YtDTs1V72SPN9CXpYeEttrDHzqd1boj6N8t2MeH9pPniXUK8u3dhagYMBpP8MojU45xz8dJQhNoryda35qoqtx8?cluster=devnet)
+- Canonical policy hash: `8ad062684b45216476714b989f1ad8d05d554d64fb1118ce53faba75794d0516`
+- Rejected DecisionRecord: [`2CSf7ckCsWhuJFVwkCzYGhKYsa6drmDjG4gWDBGn9PYV`](https://explorer.solana.com/address/2CSf7ckCsWhuJFVwkCzYGhKYsa6drmDjG4gWDBGn9PYV?cluster=devnet)
+- Executed DecisionRecord: [`5ZPptNCaukk1fm1wE7FsPDn7pXv4EBzSZX1od2ZXder5`](https://explorer.solana.com/address/5ZPptNCaukk1fm1wE7FsPDn7pXv4EBzSZX1od2ZXder5?cluster=devnet)
+
+For both records, the independent verifier reproduced the proposal hash, raw-input hash, action tag, policy hash, canonical PDA bump, and full decision hash directly from public Solana account data and the supplied raw intent.
+
 ### Verified SBPFv3 build
 
 - Program ID: `7mgbZq9YseuJpMhnRAthiz6t8i2iLVFgwG9gjkvhHRoH`
