@@ -57,7 +57,17 @@ The hardened implementation is committed to this repository and has passed five 
 - replaying a proposal hash is blocked;
 - vault transfers are gated by the program policy.
 
-The hardened implementation is **not yet deployed to Devnet**. The current Devnet program is an earlier version.
+The hardened implementation is deployed on Solana Devnet and was verified with live rejected and executed attestations on 4 December 2026.
+
+### Live Devnet verification
+
+- Program: [`7mgbZq9YseuJpMhnRAthiz6t8i2iLVFgwG9gjkvhHRoH`](https://explorer.solana.com/address/7mgbZq9YseuJpMhnRAthiz6t8i2iLVFgwG9gjkvhHRoH?cluster=devnet)
+- Hardened SBPFv3 upgrade: [`5VyXGmzJHjBeMKMbd8nBFqpdfBzEdSs7LYgaDwo2sLcES75nghF7XMDkQEXRByajs7modjWGa5s2zidSxosA2CxC`](https://explorer.solana.com/tx/5VyXGmzJHjBeMKMbd8nBFqpdfBzEdSs7LYgaDwo2sLcES75nghF7XMDkQEXRByajs7modjWGa5s2zidSxosA2CxC?cluster=devnet)
+- Keeper configuration: [`2z6Gw1FfJa47LAJZL8zTuMagEGXcZvJQ5Hzx4GreQb7uuVgWfxqj4gsUbcGudAKLFcKxC5w4DSPVd7Ymk1csEAKb`](https://explorer.solana.com/tx/2z6Gw1FfJa47LAJZL8zTuMagEGXcZvJQ5Hzx4GreQb7uuVgWfxqj4gsUbcGudAKLFcKxC5w4DSPVd7Ymk1csEAKb?cluster=devnet)
+- Rejected DecisionRecord: [`6mGWSmXchQ8rQ7ZwmZvr1JrNaN477qyTe9fEpzG3YM8Y`](https://explorer.solana.com/address/6mGWSmXchQ8rQ7ZwmZvr1JrNaN477qyTe9fEpzG3YM8Y?cluster=devnet)
+- Executed DecisionRecord: [`BcwFW21E2dXRXL9fHSht4JsMAo1dZBh2XLWfS39D4f8G`](https://explorer.solana.com/address/BcwFW21E2dXRXL9fHSht4JsMAo1dZBh2XLWfS39D4f8G?cluster=devnet)
+
+Both records were independently verified by reproducing SHA-256 hashes from their exact raw inputs.
 
 ### Verified SBPFv3 build
 
