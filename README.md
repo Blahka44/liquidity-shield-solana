@@ -59,6 +59,27 @@ The hardened implementation is committed to this repository and has passed five 
 
 The hardened implementation is deployed on Solana Devnet and was verified with live rejected and executed attestations on 4 December 2026.
 
+## Pending V2 attestation-binding upgrade
+
+Commit [`0347a22`](https://github.com/Blahka44/liquidity-shield-solana/commit/0347a22) introduces a locally tested attestation-binding upgrade. It is **not deployed to Devnet yet**.
+
+V2 changes the decision commitment so it binds the actual guarded transfer parameters:
+
+- policy version and policy hash;
+- action and risk score;
+- vault PDA;
+- source token account;
+- destination token account;
+- token mint;
+- exact token amount;
+- raw-input hash.
+
+V2 writes a new `DecisionRecordV2` account type. Legacy `DecisionRecord` accounts remain readable, and V2 intentionally uses the existing proposal PDA seeds so a proposal already recorded under V1 remains replay-blocked.
+
+For V2, typed account fields are the authoritative description of the executed transfer. The raw input JSON remains signed/hashed context and is independently committed alongside those typed fields.
+
+The generated client API changes the guarded-transfer account name from `decisionRecord` to `decisionRecordV2`. The V2 verifier is for V2 records; historic V1 records remain publicly available through the legacy account type.
+
 ### Live Devnet verification
 
 - Program: [`7mgbZq9YseuJpMhnRAthiz6t8i2iLVFgwG9gjkvhHRoH`](https://explorer.solana.com/address/7mgbZq9YseuJpMhnRAthiz6t8i2iLVFgwG9gjkvhHRoH?cluster=devnet)
