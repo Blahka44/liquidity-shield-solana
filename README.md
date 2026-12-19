@@ -118,3 +118,52 @@ Build command:
 
 ```bash
 cargo build-sbf --tools-version v1.56 --arch v3
+
+---
+
+## Current implementation: V3 signed risk controls
+
+> **Status:** deployed and verified on Solana Devnet. This section is the current implementation. Earlier V1/V2 notes and evidence above are historical.
+
+Liquidity Shield V3 is a pre-execution guard for an SPL-token vault plus an immutable attestation layer for AI-proposed transfers.
+
+Before a token CPI can execute, V3 requires all of the following:
+
+1. The configured keeper signs the guarded transfer.
+2. A separately configured risk-attestor key signs the exact transfer commitment using Solana's Ed25519 precompile.
+3. The raw proposal hash, action, risk score, vault, source account, destination account, mint, amount, policy version, risk-control snapshot, and oracle commitment are bound into `DecisionRecordV3.decision_hash`.
+4. The destination token account is explicitly allowlisted.
+5. The amount is within the per-transfer cap.
+6. The amount remains within the rolling spend-window cap.
+7. The policy permits the action and risk score.
+
+If policy or mechanical controls reject a validly attested proposal, no tokens move and an immutable `REJECTED` `DecisionRecordV3` is written. If approved, the program performs the SPL Token CPI first, then writes `EXECUTED`.
+
+The legacy V2 guarded-transfer instruction is disabled in V3 so it cannot bypass the oracle and mechanical controls.
+
+### V3 account model
+
+- `RiskConfig PDA` — `[b"risk_config", policy]`; risk-attestor public key, per-transfer cap, rolling cap, and window duration.
+- `RecipientConfig PDA` — `[b"recipient", policy, destination_token_account]`; explicit allowlist entry.
+- `SpendWindow PDA` — `[b"spend_window", policy]`; on-chain rolling-spend accounting.
+- `DecisionRecordV3 PDA` — `[b"decision", policy, proposal_hash]`; immutable attestation with canonical bump and typed transfer fields.
+
+### Devnet V3 evidence
+
+- Program: [7mgbZq9YseuJpMhnRAthiz6t8i2iLVFgwG9gjkvhHRoH](https://explorer.solana.com/address/7mgbZq9YseuJpMhnRAthiz6t8i2iLVFgwG9gjkvhHRoH?cluster=devnet)
+- V3 upgrade: [2KjXqksKuo9yb6LpWVKKEekASio87RxBpBJQvgaEHUDxroaSgT6kgRgMee2CiouFFfDZ7k7gkeTE2KH3Luv8foaR](https://explorer.solana.com/tx/2KjXqksKuo9yb6LpWVKKEekASio87RxBpBJQvgaEHUDxroaSgT6kgRgMee2CiouFFfDZ7k7gkeTE2KH3Luv8foaR?cluster=devnet)
+- V3 rejected attestation: [CEp1KhsB3zo1m6eZHva92cNHogULLTgvda8vdFg8vKRC](https://explorer.solana.com/address/CEp1KhsB3zo1m6eZHva92cNHogULLTgvda8vdFg8vKRC?cluster=devnet)
+- V3 executed attestation: [2eiQNxJNnxToRvBVgF7ybUwi7B8z5j7kzusvickZY937](https://explorer.solana.com/address/2eiQNxJNnxToRvBVgF7ybUwi7B8z5j7kzusvickZY937?cluster=devnet)
+
+### Verification
+
+```bash
+npx ts-node scripts/verify_attestation_v3.ts <proposal-hash-hex> '<exact-raw-input-json>'
+The verifier is read-only. It fetches the public V3 record from Solana, recomputes the raw-input hash and transfer-bound decision hash, verifies the policy PDA and canonical PDA bump, and confirms the stored oracle commitment.
+Local security checks
+cargo build-sbf --tools-version v1.56 --arch v3
+npx tsc --noEmit
+anchor test --skip-build
+The V3 suite has seven passing checks: configuration, policy rejection without movement, unsigned-proposal rejection, attested execution, per-transfer cap, allowlist enforcement, and rolling-spend enforcement.
+Deployment scope
+This is a Devnet reference implementation, not an audited mainnet product. The Devnet risk-attestor key is currently stored separately from the program source but on the same development machine as the upgrade wallet. A production deployment should use independently operated signing infrastructure and move upgrade authority to a multisig after external review.
