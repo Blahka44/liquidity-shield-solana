@@ -1,0 +1,102 @@
+use anchor_lang::prelude::*;
+use sha2::{Sha256, Digest};
+
+declare_id!("ATCJcCmuSUdTxa8rH7JEFyqQpbW1xx59MBBbSzWbmskG");
+
+#[program]
+pub mod liquidity_shield_solana {
+    use super::*;
+
+    pub fn init_policy(ctx: Context<InitPolicy>, max_amount: u64) -> Result<()> {
+        let policy = &mut ctx.accounts.policy;
+        policy.authority = ctx.accounts.authority.key();
+        policy.max_amount = max_amount;
+        Ok(())
+    }
+
+    pub fn execute_guarded_action(
+        ctx: Context<ExecuteAction>, 
+        amount: u64, 
+        agent_id: String, 
+        action_data: String
+    ) -> Result<()> {
+        let policy = &ctx.accounts.policy;
+        
+        if amount > policy.max_amount {
+            let record = &mut ctx.accounts.decision_record;
+            record.agent_id = agent_id;
+            record.action_type = "TRANSFER".to_string();
+            record.outcome = "REJECTED".to_string();
+            record.timestamp = Clock::get()?.unix_timestamp;
+            
+            let mut hasher = Sha256::new(); 
+            hasher.update(action_data.as_bytes()); 
+            let result = hasher.finalize();
+            record.decision_hash = result.into();
+
+            return err!(ErrorCode::PolicyViolation);
+        }
+
+        let record = &mut ctx.accounts.decision_record;
+        record.agent_id = agent_id;
+        record.action_type = "TRANSFER".to_string();
+        record.outcome = "EXECUTED".to_string();
+        record.timestamp = Clock::get()?.unix_timestamp;
+        
+        let mut hasher = Sha256::new(); 
+        hasher.update(action_data.as_bytes()); 
+        let result = hasher.finalize();
+        record.decision_hash = result.into();
+        
+        Ok(())
+    }
+}
+
+#[derive(Accounts)]
+pub struct InitPolicy<'info> {
+    #[account(init, payer = authority, space = 8 + 32 + 8)]
+    pub policy: Account<'info, Policy>,
+    #[account(mut)]
+    pub authority: Signer<'info>,
+    pub system_program: Program<'info, System>,
+}
+
+#[derive(Accounts)]
+pub struct ExecuteAction<'info> {
+    #[account(mut)]
+    pub policy: Account<'info, Policy>,
+    
+    #[account(
+        init_if_needed, 
+        payer = authority, 
+        space = 8 + 32 + 16 + 16 + 32 + 8,
+        seeds = [b"record", policy.key().as_ref()],
+        bump
+    )]
+    pub decision_record: Account<'info, DecisionRecord>,
+    
+    #[account(mut)]
+    pub authority: Signer<'info>,
+    pub system_program: Program<'info, System>,
+}
+
+#[account]
+pub struct Policy {
+    pub authority: Pubkey,
+    pub max_amount: u64,
+}
+
+#[account]
+pub struct DecisionRecord {
+    pub agent_id: String,
+    pub action_type: String,
+    pub outcome: String,
+    pub decision_hash: [u8; 32],
+    pub timestamp: i64,
+}
+
+#[error_code]
+pub enum ErrorCode {
+    #[msg("Policy Violation: Transaction exceeds max allowed amount.")]
+    PolicyViolation,
+}

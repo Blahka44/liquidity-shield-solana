@@ -1,0 +1,15 @@
+* { box-sizing: border-box; }
+html, body {
+  margin: 0;
+  padding: 0;
+  background: #ffffff;
+  color: #111111;
+  font-family: ui-sans-serif, system-ui, -apple-system, sans-serif;
+}
+a { color: #0b57d0; }
+code {
+  background: #f1f3f4;
+  padding: 1px 5px;
+  border-radius: 4px;
+  font-size: 0.9em;
+}

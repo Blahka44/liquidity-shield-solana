@@ -1,0 +1,47 @@
+import * as anchor from "@coral-xyz/anchor";
+import { Program } from "@coral-xyz/anchor";
+import { LiquidityShieldSolana } from "../target/types/liquidity_shield_solana";
+import { assert } from "chai";
+
+describe("liquidity_shield_solana", () => {
+  const provider = anchor.AnchorProvider.env();
+  anchor.setProvider(provider);
+  const program = anchor.workspace.LiquidityShieldSolana as Program<LiquidityShieldSolana>;
+
+  it("Rejects rogue agent transaction", async () => {
+    const policyKeypair = anchor.web3.Keypair.generate();
+    await program.methods.initPolicy(new anchor.BN(100))
+      .accounts({
+        policy: policyKeypair.publicKey,
+        authority: provider.wallet.publicKey,
+        systemProgram: anchor.web3.SystemProgram.programId,
+      })
+      .signers([policyKeypair])
+      .rpc();
+
+    const [decisionRecordPda] = anchor.web3.PublicKey.findProgramAddressSync(
+      [Buffer.from("record"), policyKeypair.publicKey.toBuffer()],
+      program.programId
+    );
+
+    try {
+      await program.methods.executeGuardedAction(
+        new anchor.BN(500),
+        "Agent007",
+        "Transfer 500 to hacker wallet"
+      )
+      .accounts({
+        policy: policyKeypair.publicKey,
+        decisionRecord: decisionRecordPda,
+        authority: provider.wallet.publicKey,
+        systemProgram: anchor.web3.SystemProgram.programId,
+      })
+      .rpc();
+      
+      assert.fail("Should have failed with PolicyViolation");
+    } catch (err) {
+      assert.include(err.toString(), "Policy Violation");
+      console.log("✅ The Guard successfully reverted the rogue transaction!");
+    }
+  });
+});
